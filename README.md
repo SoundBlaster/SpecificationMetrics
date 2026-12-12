@@ -196,8 +196,8 @@ unmapped ownership stays provisional.
 
 Rule v12 can establish Swift liveness when a function constructs a struct
 with a direct `Specification` conformance in a local `let` and uses its
-`isSatisfiedBy(_:)` evaluator. It supports direct calls, `Optional.map`, and
-`Array.filter` with explicitly typed inputs. Select the conventional SwiftPM
+`isSatisfiedBy(_:)` evaluator in a direct call with an explicitly typed input.
+Higher-order method references stay `unknown`. Select the conventional SwiftPM
 target sources and their literal `Package.swift` as application sources. The
 report includes construction and evaluation locations. Swift declarations
 without supported evidence remain `unknown`. Recollect both sides of a

@@ -84,8 +84,8 @@ does not suppress those errors. See the [source-bound audit](swift-parser-isoins
 ## Swift liveness in v12
 
 Counting rule v12 adds positive Swift runtime-use evidence for a local
-Specification struct evaluated directly or through `Optional.map` or
-`Array.filter` in a resolved conventional SwiftPM application target. An observed declaration can
+Specification struct evaluated by a direct method call in a resolved
+conventional SwiftPM application target. An observed declaration can
 move from `unknown` to `live`, which can clear liveness review. Both statuses
 contribute to `S`, and the v12 change leaves decision accounting intact.
 Recollect both sides under v12 before comparing. See the

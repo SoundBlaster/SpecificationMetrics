@@ -97,7 +97,7 @@ impl<'a> SwiftLiveness<'a> {
                     && matches!(node.kind(), "simple_identifier" | "type_identifier")
                     && identifier(node, source_bytes) == definition.name
                     && is_name_binding(node))
-                    || extension_declares_member(node, source_bytes, "isSatisfiedBy")
+                    || extension_declares_evaluator(node, source_bytes)
                     || (is_extension(node, source_bytes)
                         && child(node, "inheritance_specifier").is_some()
                         && field_text(node, "name", source_bytes).is_some_and(|name| {
@@ -109,16 +109,6 @@ impl<'a> SwiftLiveness<'a> {
             }
         }
 
-        let ambiguous_consumers = ["map", "filter"]
-            .into_iter()
-            .filter(|member| {
-                target.iter().any(|source| {
-                    any_node(source.tree.root_node(), |node| {
-                        extension_declares_member(node, source.source.as_bytes(), member)
-                    })
-                })
-            })
-            .collect::<HashSet<_>>();
         for source in target {
             if !source.source.contains(&definition.name)
                 || has_build_directive(source.tree.root_node(), source.source.as_bytes())
@@ -131,20 +121,15 @@ impl<'a> SwiftLiveness<'a> {
                 if !is_top_level_function(node) {
                     return false;
                 }
-                evidence = find_evaluation(
-                    node,
-                    source.source.as_bytes(),
-                    &definition.name,
-                    input_type,
-                    &ambiguous_consumers,
-                );
+                evidence =
+                    find_evaluation(node, source.source.as_bytes(), &definition.name, input_type);
                 evidence.is_some()
             });
-            if let Some((constructor, application, operation)) = evidence {
+            if let Some((constructor, application)) = evidence {
                 let construct = constructor.start_position();
                 let apply = application.start_position();
                 return Some(format!(
-                    "resolved Swift {operation} at {}:{}:{} from constructor at {}:{}:{}",
+                    "resolved Swift isSatisfiedBy call at {}:{}:{} from constructor at {}:{}:{}",
                     source.path,
                     apply.row + 1,
                     apply.column + 1,
@@ -388,38 +373,18 @@ fn is_extension(node: Node<'_>, source: &[u8]) -> bool {
 
 // An extension may add an applicable overload through a protocol, alias,
 // or constraint. Leave those calls unresolved without Swift type checking.
-fn extension_declares_member(node: Node<'_>, source: &[u8], member: &str) -> bool {
+fn extension_declares_evaluator(node: Node<'_>, source: &[u8]) -> bool {
     is_extension(node, source)
         && node.child_by_field_name("body").is_some_and(|body| {
             children(body).any(|node| {
                 node.child_by_field_name("name")
-                    .is_some_and(|name| identifier(name, source) == member)
+                    .is_some_and(|name| identifier(name, source) == "isSatisfiedBy")
             })
         })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EvaluatorInput {
-    Value,
-    Optional,
-    Array,
-}
-
-fn matching_input(node: Node<'_>, source: &[u8], input_type: &str) -> Option<EvaluatorInput> {
-    if child(node, "user_type").is_some_and(|ty| text(ty, source) == input_type) {
-        Some(EvaluatorInput::Value)
-    } else if child(node, "optional_type")
-        .is_some_and(|ty| field_text(ty, "wrapped", source) == Some(input_type))
-    {
-        Some(EvaluatorInput::Optional)
-    } else if child(node, "array_type")
-        .and_then(|array| child(array, "user_type"))
-        .is_some_and(|ty| text(ty, source) == input_type)
-    {
-        Some(EvaluatorInput::Array)
-    } else {
-        None
-    }
+fn matches_input_type(node: Node<'_>, source: &[u8], input_type: &str) -> bool {
+    child(node, "user_type").is_some_and(|ty| text(ty, source) == input_type)
 }
 
 fn find_evaluation<'tree>(
@@ -427,8 +392,7 @@ fn find_evaluation<'tree>(
     source: &[u8],
     type_name: &str,
     input_type: &str,
-    ambiguous_consumers: &HashSet<&str>,
-) -> Option<(Node<'tree>, Node<'tree>, &'static str)> {
+) -> Option<(Node<'tree>, Node<'tree>)> {
     let scope = function
         .parent()
         .filter(|parent| parent.kind() != "source_file")
@@ -438,15 +402,11 @@ fn find_evaluation<'tree>(
     }
     let statements = child(function.child_by_field_name("body")?, "statements")?;
     let mut inputs = children(function)
-        .filter(|node| node.kind() == "parameter")
-        .filter_map(|node| {
-            let name = node.child_by_field_name("name")?;
-            (name.kind() == "simple_identifier").then_some((
-                identifier(name, source),
-                matching_input(node, source, input_type)?,
-            ))
-        })
-        .collect::<HashMap<_, _>>();
+        .filter(|node| node.kind() == "parameter" && matches_input_type(*node, source, input_type))
+        .filter_map(|node| node.child_by_field_name("name"))
+        .filter(|name| name.kind() == "simple_identifier")
+        .map(|name| identifier(name, source))
+        .collect::<HashSet<_>>();
     let mut rules = HashMap::new();
     for statement in children(statements) {
         // A guard can introduce a binding visible to following statements.
@@ -473,14 +433,14 @@ fn find_evaluation<'tree>(
             });
         }
         // Never follow captured bindings or descend into a second lexical scope.
-        if let Some(evidence) = find_call(statement, source, &rules, &inputs, ambiguous_consumers) {
+        if let Some(evidence) = find_call(statement, source, &rules, &inputs) {
             return Some(evidence);
         }
         if let Some(name) = simple_binding(statement, source)
-            && let Some(input) = child(statement, "type_annotation")
-                .and_then(|annotation| matching_input(annotation, source, input_type))
+            && child(statement, "type_annotation")
+                .is_some_and(|annotation| matches_input_type(annotation, source, input_type))
         {
-            inputs.insert(name, input);
+            inputs.insert(name);
         }
         if let Some((name, value)) = simple_let(statement, source)
             && let Some((callee, arguments)) = call_parts(value)
@@ -498,41 +458,23 @@ fn find_call<'tree>(
     node: Node<'tree>,
     source: &[u8],
     rules: &HashMap<&str, Node<'tree>>,
-    inputs: &HashMap<&str, EvaluatorInput>,
-    ambiguous_consumers: &HashSet<&str>,
-) -> Option<(Node<'tree>, Node<'tree>, &'static str)> {
+    inputs: &HashSet<&str>,
+) -> Option<(Node<'tree>, Node<'tree>)> {
     if let Some((callee, arguments)) = call_parts(node) {
         let args = children(arguments).collect::<Vec<_>>();
         if let [argument] = args.as_slice()
             && argument.kind() == "value_argument"
             && argument.child_by_field_name("name").is_none()
             && let Some(value) = argument.child_by_field_name("value")
+            && value.kind() == "simple_identifier"
+            && inputs.contains(identifier(value, source))
+            && let Some(constructor) =
+                evaluator_receiver(callee, source).and_then(|receiver| rules.get(receiver))
         {
-            if value.kind() == "simple_identifier"
-                && inputs.get(identifier(value, source)) == Some(&EvaluatorInput::Value)
-                && let Some(constructor) = member_target(callee, "isSatisfiedBy", source)
-                    .and_then(|receiver| rules.get(receiver))
-            {
-                return Some((*constructor, node, "isSatisfiedBy call"));
-            }
-            if let Some(constructor) = member_target(value, "isSatisfiedBy", source)
-                .and_then(|receiver| rules.get(receiver))
-            {
-                for (member, input, operation) in [
-                    ("map", EvaluatorInput::Optional, "Optional.map"),
-                    ("filter", EvaluatorInput::Array, "Array.filter"),
-                ] {
-                    if !ambiguous_consumers.contains(member)
-                        && member_target(callee, member, source)
-                            .is_some_and(|receiver| inputs.get(receiver) == Some(&input))
-                    {
-                        return Some((*constructor, node, operation));
-                    }
-                }
-            }
+            return Some((*constructor, node));
         }
     }
-    let inspect = |child| find_call(child, source, rules, inputs, ambiguous_consumers);
+    let inspect = |child| find_call(child, source, rules, inputs);
     // Only traverse evaluation expressions in the current lexical scope.
     match node.kind() {
         "if_statement"
@@ -554,13 +496,12 @@ fn find_call<'tree>(
         | "tuple_expression"
         | "value_argument"
         | "value_arguments" => children(node).find_map(inspect),
-        "navigation_expression" => node.child_by_field_name("target").and_then(inspect),
         "property_declaration" => node.child_by_field_name("value").and_then(inspect),
         _ => None,
     }
 }
 
-fn member_target<'a>(node: Node<'_>, member: &str, source: &'a [u8]) -> Option<&'a str> {
+fn evaluator_receiver<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     if node.kind() != "navigation_expression" || node.child_count() != 2 {
         return None;
     }
@@ -569,7 +510,7 @@ fn member_target<'a>(node: Node<'_>, member: &str, source: &'a [u8]) -> Option<&
     (target.kind() == "simple_identifier"
         && suffix
             .child_by_field_name("suffix")
-            .is_some_and(|name| identifier(name, source) == member))
+            .is_some_and(|name| identifier(name, source) == "isSatisfiedBy"))
     .then(|| identifier(target, source))
 }
 
@@ -721,7 +662,7 @@ struct Ready: Specification {
     func isSatisfiedBy(_ input: String) -> Bool { !input.isEmpty }
 }
 "#;
-    const CONSUMER: &str = r#"func evaluate(_ input: String) -> Bool {
+    const OPTIONAL_MAP: &str = r#"func evaluate(_ input: String) -> Bool {
     let effective: String?
     if input.isEmpty { effective = nil } else { effective = input }
     let rule = Ready()
@@ -736,40 +677,41 @@ struct Ready: Specification {
     }
 
     #[test]
-    fn swift_optional_map_liveness_requires_resolved_application_evidence() {
+    fn swift_direct_liveness_requires_resolved_application_evidence() {
         let scope = ScopeManifest::parse(
             "schema_version=1\n[[source_sets]]\nrole='application'\npaths=['.']\n\
              [[source_sets]]\nrole='test'\npaths=['Tests', 'Sources/Core/Test.swift']",
         )
         .unwrap();
         let cases = [
-            ("resolved", "Sources/Core/Consumer.swift", CONSUMER.to_owned(), None, PACKAGE, Live),
+            ("resolved", "Sources/Core/Consumer.swift", DIRECT.to_owned(), None, PACKAGE, Live),
             ("only construction", "Sources/Core/Consumer.swift",
-                CONSUMER.replace("return effective.map(rule.isSatisfiedBy) == true", "return true"),
+                DIRECT.replace("return rule.isSatisfiedBy(input)", "return true"),
                 None, PACKAGE, Unknown),
             ("text or unrelated member", "Sources/Core/Consumer.swift",
-                CONSUMER.replace("return effective.map(rule.isSatisfiedBy) == true",
-                    "// effective.map(rule.isSatisfiedBy)\n    let text = \"effective.map(rule.isSatisfiedBy)\"\n    return input.map(other.isSatisfiedBy) == true"),
+                DIRECT.replace("return rule.isSatisfiedBy(input)",
+                    "// rule.isSatisfiedBy(input)\n    let text = \"rule.isSatisfiedBy(input)\"\n    return other.isSatisfiedBy(input)"),
                 None, PACKAGE, Unknown),
-            ("non-optional receiver", "Sources/Core/Consumer.swift",
-                CONSUMER.replace("effective.map", "input.map"), None, PACKAGE, Unknown),
+            ("untyped argument", "Sources/Core/Consumer.swift",
+                DIRECT.replace("let rule", "let inferred = input\n    let rule").replace("isSatisfiedBy(input)", "isSatisfiedBy(inferred)"),
+                None, PACKAGE, Unknown),
             ("local type shadow", "Sources/Core/Consumer.swift",
-                CONSUMER.replace("let rule = Ready()", "typealias Ready = ForeignRule\n    let rule = Ready()"),
+                DIRECT.replace("let rule = Ready()", "typealias Ready = ForeignRule\n    let rule = Ready()"),
                 None, PACKAGE, Unknown),
             ("guard binding shadows instance", "Sources/Core/Consumer.swift",
-                CONSUMER.replace("return effective.map", "guard let rule = elsewhere else { return false }\n    return effective.map"),
+                DIRECT.replace("return rule.isSatisfiedBy", "guard let rule = elsewhere else { return false }\n    return rule.isSatisfiedBy"),
                 None, PACKAGE, Unknown),
-            ("ambiguous declaration", "Sources/Core/Consumer.swift", CONSUMER.to_owned(),
+            ("ambiguous declaration", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
                 Some(("Sources/Core/Duplicate.swift", "struct Ready {}")), PACKAGE, Unknown),
-            ("other target", "Sources/Other/Consumer.swift", CONSUMER.to_owned(), None, PACKAGE, Unknown),
-            ("test-only use", "Tests/CoreTests/Consumer.swift", CONSUMER.to_owned(), None, PACKAGE, Unknown),
-            ("incomplete target", "Sources/Core/Consumer.swift", CONSUMER.to_owned(),
+            ("other target", "Sources/Other/Consumer.swift", DIRECT.to_owned(), None, PACKAGE, Unknown),
+            ("test-only use", "Tests/CoreTests/Consumer.swift", DIRECT.to_owned(), None, PACKAGE, Unknown),
+            ("incomplete target", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
                 Some(("Sources/Core/Test.swift", "struct Ready {}")), PACKAGE, Unknown),
-            ("incomplete parse", "Sources/Core/Consumer.swift", CONSUMER.to_owned(),
+            ("incomplete parse", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
                 Some(("Sources/Core/Broken.swift", "func {")), PACKAGE, Unknown),
-            ("conditional build", "Sources/Core/Consumer.swift", format!("#if FEATURE\n{CONSUMER}#endif\n"),
+            ("conditional build", "Sources/Core/Consumer.swift", format!("#if FEATURE\n{DIRECT}#endif\n"),
                 None, PACKAGE, Unknown),
-            ("custom target layout", "Sources/Core/Consumer.swift", CONSUMER.to_owned(),
+            ("custom target layout", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
                 None, "import PackageDescription\nlet package = Package(name: \"Fixture\", targets: [.target(name: \"Core\", sources: [\"Rule.swift\"])])", Unknown),
         ];
         for (case, path, consumer, additional, package, expected) in cases {
@@ -798,7 +740,7 @@ struct Ready: Specification {
             if expected == Live {
                 assert_eq!(
                     result.evidence,
-                    "resolved Swift Optional.map at Sources/Core/Consumer.swift:5:12 from constructor at Sources/Core/Consumer.swift:4:16"
+                    "resolved Swift isSatisfiedBy call at Sources/Core/Consumer.swift:3:12 from constructor at Sources/Core/Consumer.swift:2:16"
                 );
                 assert!(!scan.liveness_review_required);
             }
@@ -825,7 +767,7 @@ struct Ready: Specification {
             ),
             (
                 "protocol extension and Optional.map",
-                CONSUMER
+                OPTIONAL_MAP
                     .replace("String", "Int")
                     .replace("input.isEmpty", "input == 0"),
                 Some(OVERLOAD),
@@ -903,66 +845,55 @@ struct Ready: Specification {
     }
 
     #[test]
-    fn swift_array_filter_requires_a_matching_annotated_element_type() {
+    fn swift_higher_order_method_references_are_unknown_even_with_typed_receivers() {
         let filter = r#"func evaluate(_ input: [String]) -> [Int] {
     let contexts: [String] = input
     let rule = Ready()
     return contexts.filter(rule.isSatisfiedBy).map(\.count)
 }
 "#;
-        for (case, consumer, extension, expected) in [
-            ("typed filter", filter.to_owned(), None, Live),
-            (
-                "inferred array",
-                filter.replace("contexts: [String]", "contexts"),
-                None,
-                Unknown,
-            ),
-            (
-                "different element type",
-                filter.replace("String", "Int"),
-                None,
-                Unknown,
-            ),
-            (
-                "shadowed array",
-                filter.replace(
-                    "    return contexts",
-                    "    guard let contexts = other else { return [] }\n    return contexts",
-                ),
-                None,
-                Unknown,
-            ),
-            (
-                "competing filter",
-                filter.to_owned(),
-                Some(
-                    "extension Array { func filter(_ predicate: (Element) -> Bool) -> [Element] { [] } }",
-                ),
-                Unknown,
-            ),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            write(root.path(), "Package.swift", PACKAGE);
-            write(root.path(), "Sources/Core/Rule.swift", RULE);
-            write(root.path(), "Sources/Core/Consumer.swift", &consumer);
-            if let Some(extension) = extension {
-                write(root.path(), "Sources/Core/Extension.swift", extension);
-            }
-            let scan = scan_with_scope(root.path(), &[], None).unwrap();
-            assert!(
-                scan.parse_issues.is_empty(),
-                "{case}: {:?}",
-                scan.parse_issues
-            );
-            let result = &scan.specification_liveness[0];
-            assert_eq!(result.status, expected, "{case}: {}", result.evidence);
-            if expected == Live {
+        let imported_overloads = r#"
+extension Optional where Wrapped == String {
+    public func map(_ transform: (String) -> Bool) -> Bool? { false }
+}
+extension Array where Element == String {
+    public func filter(_ predicate: (String) -> Bool) -> [String] { [] }
+}
+"#;
+        for (case, source) in [("Optional.map", OPTIONAL_MAP), ("Array.filter", filter)] {
+            for imported in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let package = if imported {
+                    PACKAGE.replace(
+                        r#".target(name: "Core")"#,
+                        r#".target(name: "Core", dependencies: ["Other"])"#,
+                    )
+                } else {
+                    PACKAGE.to_owned()
+                };
+                let consumer = if imported {
+                    write(
+                        root.path(),
+                        "Sources/Other/Overloads.swift",
+                        imported_overloads,
+                    );
+                    format!("import Other\n{source}")
+                } else {
+                    source.to_owned()
+                };
+                write(root.path(), "Package.swift", &package);
+                write(root.path(), "Sources/Core/Rule.swift", RULE);
+                write(root.path(), "Sources/Core/Consumer.swift", &consumer);
+                let scan = scan_with_scope(root.path(), &[], None).unwrap();
                 assert!(
-                    result
-                        .evidence
-                        .contains("Array.filter at Sources/Core/Consumer.swift:4:12"),
-                    "{}",
+                    scan.parse_issues.is_empty(),
+                    "{case}: {:?}",
+                    scan.parse_issues
+                );
+                let result = &scan.specification_liveness[0];
+                assert_eq!(
+                    result.status, Unknown,
+                    "{case}, imported={imported}: {}",
                     result.evidence
                 );
             }

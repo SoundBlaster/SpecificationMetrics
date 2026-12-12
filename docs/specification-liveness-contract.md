@@ -48,7 +48,7 @@ that could contain uses also force `unknown`.
 | Language | Named declaration | Resolved runtime use | Externally visible or dynamic cases |
 | --- | --- | --- | --- |
 | Python | A class recognized through a Specification base class or the versioned class marker. | Resolve imports/aliases across the measured package; count construction or passing the class/instance to a known evaluator, combinator, or explicit registry. | A non-private importable class, a package export such as `__all__`, `getattr`/`globals` lookup, or unresolved plugin loading is `unknown` unless closed-world evidence resolves it. |
-| Swift | A class or struct conforming to a recognized Specification protocol or the `SpecificationMetricV1` marker. | Resolve a same-target local constructor and application through an instance `isSatisfiedBy(_:)` call, `Optional.map`, or `Array.filter` with explicitly typed inputs. | Unresolved ownership, reflection, registration, or absence of supported evidence leaves liveness `unknown`. |
+| Swift | A class or struct conforming to a recognized Specification protocol or the `SpecificationMetricV1` marker. | Resolve a same-target local constructor and application through a direct instance `isSatisfiedBy(_:)` call with an explicitly typed input. | Unresolved ownership, reflection, registration, or absence of supported evidence leaves liveness `unknown`. |
 | Rust | A type with a recognized Specification trait implementation or the versioned marker trait. | Resolve crate/module paths; count value construction, passing the value to evaluation/composition, or an explicit static factory registration. | Public library API, incomplete crate/target membership, unresolved macro-generated registration, or runtime plugin lookup is `unknown` unless closed-world evidence resolves it. |
 
 ## Report and fixture requirements
@@ -105,16 +105,16 @@ support the `name` and `dependencies` labels. Resources, exclusions, alternate
 manifests, and symlinks in the target leave its ownership unresolved. A
 single resolvable nominal declaration and exactly one instance
 `isSatisfiedBy(_:)` implementation returning `Bool` are required.
-Class inheritance, marker-only conformances, and competing evaluator,
-`map`, or `filter` overloads leave the affected use unresolved.
+Class inheritance, marker-only conformances, and competing evaluator
+overloads leave the affected use unresolved.
 
 In a supported function, the resolver follows a simple local
-`let rule = Rule()` to `rule.isSatisfiedBy(value)`,
-`value.map(rule.isSatisfiedBy)`, or `values.filter(rule.isSatisfiedBy)`.
-The input parameter or local binding must have an explicit annotation
-matching the evaluator's argument type, optionally wrapped as `T?` for
-`map` or `[T]` for `filter`. It records one resolved use with its location
-and the constructor location. The implemented subset leaves construction alone, an uninvoked
+`let rule = Rule()` to a direct `rule.isSatisfiedBy(value)` call.
+The input parameter or local binding must have an explicit type annotation
+matching the evaluator's parameter type. It records one resolved use with its
+location and the constructor location. Passing a method reference to
+`Optional.map` or `Array.filter` remains `unknown` because imported overloads
+can change which higher-order method runs. The implemented subset leaves construction alone, an uninvoked
 method reference, uncertain bindings, conditional compilation, macros,
 registration, and other unsupported forms `unknown`. Swift v12 establishes
 positive source evidence only and assigns no Swift declaration `dead`.
