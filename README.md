@@ -195,7 +195,8 @@ types can opt in through a local `SpecificationMetricV1` trait and a
 unmapped ownership stays provisional.
 
 Rule v12 can establish Swift liveness when a function constructs a struct
-with a direct `Specification` conformance in a local `let` and uses its
+with a direct `Specification` conformance and a synthesized `init()` in a
+local `let` and uses its
 `isSatisfiedBy(_:)` evaluator in a direct call with an explicitly typed input.
 Higher-order method references stay `unknown`. Select the conventional SwiftPM
 target sources and their literal `Package.swift` as application sources. The

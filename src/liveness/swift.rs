@@ -75,13 +75,9 @@ impl<'a> SwiftLiveness<'a> {
                 && field_text(*node, "name", bytes) == Some(&definition.name)
         })?;
         if has_build_directive(root, bytes)
-            || children(declaration).any(|node| {
-                node.kind() == "type_parameters"
-                    || node.kind() == "attribute"
-                    || (node.kind() == "modifiers"
-                        && children(node).any(|modifier| modifier.kind() == "attribute"))
-            })
+            || child(declaration, "type_parameters").is_some()
             || !has_specification_conformance(declaration, bytes)
+            || !has_synthesized_initializer(declaration, bytes)
         {
             return None;
         }
@@ -97,13 +93,8 @@ impl<'a> SwiftLiveness<'a> {
                     && matches!(node.kind(), "simple_identifier" | "type_identifier")
                     && identifier(node, source_bytes) == definition.name
                     && is_name_binding(node))
-                    || extension_declares_evaluator(node, source_bytes)
-                    || (is_extension(node, source_bytes)
-                        && child(node, "inheritance_specifier").is_some()
-                        && field_text(node, "name", source_bytes).is_some_and(|name| {
-                            name.rsplit('.').next().map(|name| name.trim_matches('`'))
-                                == Some(&definition.name)
-                        }))
+                    || matches!(node.kind(), "attribute" | "macro_invocation")
+                    || has_competing_extension(node, &definition.name, source_bytes)
             }) {
                 return None;
             }
@@ -329,6 +320,23 @@ fn has_specification_conformance(node: Node<'_>, source: &[u8]) -> bool {
     ) && bases.next().is_none()
 }
 
+// This subset uses only the synthesized zero-argument initializer of a
+// struct without instance storage. Explicit and generated initializers may
+// return Optional<Self> or change overload selection.
+fn has_synthesized_initializer(node: Node<'_>, source: &[u8]) -> bool {
+    node.child_by_field_name("body").is_some_and(|body| {
+        children(body).all(|member| match member.kind() {
+            "comment" | "multiline_comment" | "function_declaration" => true,
+            "property_declaration" => child(member, "modifiers").is_some_and(|modifiers| {
+                children(modifiers).any(|modifier| {
+                    modifier.kind() == "property_modifier" && text(modifier, source) == "static"
+                })
+            }),
+            _ => false,
+        })
+    })
+}
+
 fn evaluator_input_type<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     let body = node.child_by_field_name("body")?;
     let mut methods = children(body).filter(|member| {
@@ -371,16 +379,23 @@ fn is_extension(node: Node<'_>, source: &[u8]) -> bool {
         && field_text(node, "declaration_kind", source) == Some("extension")
 }
 
-// An extension may add an applicable overload through a protocol, alias,
-// or constraint. Leave those calls unresolved without Swift type checking.
-fn extension_declares_evaluator(node: Node<'_>, source: &[u8]) -> bool {
+// Extensions can introduce initializers and evaluator overloads through
+// protocol constraints or aliases. Keep those targets unresolved.
+fn has_competing_extension(node: Node<'_>, type_name: &str, source: &[u8]) -> bool {
     is_extension(node, source)
-        && node.child_by_field_name("body").is_some_and(|body| {
-            children(body).any(|node| {
-                node.child_by_field_name("name")
-                    .is_some_and(|name| identifier(name, source) == "isSatisfiedBy")
+        && (node.child_by_field_name("name").is_some_and(|name| {
+            children(name)
+                .filter(|part| part.kind() == "type_identifier")
+                .last()
+                .is_some_and(|part| identifier(part, source) == type_name)
+        }) || node.child_by_field_name("body").is_some_and(|body| {
+            children(body).any(|member| {
+                member.kind() == "init_declaration"
+                    || member
+                        .child_by_field_name("name")
+                        .is_some_and(|name| identifier(name, source) == "isSatisfiedBy")
             })
-        })
+        }))
 }
 
 fn matches_input_type(node: Node<'_>, source: &[u8], input_type: &str) -> bool {
@@ -842,6 +857,147 @@ struct Ready: Specification {
             assert_eq!(scan.specification_liveness.len(), 1, "{case}");
             assert_eq!(scan.specification_liveness[0].status, expected, "{case}");
         }
+    }
+
+    #[test]
+    fn swift_liveness_requires_a_synthesized_nonfailable_initializer() {
+        let cases = [
+            ("synthesized", RULE.to_owned(), None, Live),
+            (
+                "static member",
+                RULE.replace("    func", "    static let count = 0\n    func"),
+                None,
+                Live,
+            ),
+            (
+                "failable",
+                RULE.replace("    func", "    init?() { return nil }\n    func"),
+                None,
+                Unknown,
+            ),
+            (
+                "implicitly unwrapped failable",
+                RULE.replace("    func", "    init!() { return nil }\n    func"),
+                None,
+                Unknown,
+            ),
+            (
+                "explicit nonfailable",
+                RULE.replace("    func", "    init() {}\n    func"),
+                None,
+                Unknown,
+            ),
+            (
+                "overload with a default",
+                RULE.replace(
+                    "    func",
+                    "    init?(enabled: Bool = true) { return nil }\n    func",
+                ),
+                None,
+                Unknown,
+            ),
+            (
+                "unavailable initializer",
+                RULE.replace(
+                    "    func",
+                    "    @available(*, unavailable) init() {}\n    func",
+                ),
+                None,
+                Unknown,
+            ),
+            (
+                "instance storage",
+                RULE.replace("    func", "    let token: String\n    func"),
+                None,
+                Unknown,
+            ),
+            (
+                "conditional extension initializer",
+                RULE.to_owned(),
+                Some(
+                    "extension Ready {\n#if FEATURE\n    init?(flag: Bool = true) { return nil }\n#endif\n}",
+                ),
+                Unknown,
+            ),
+            (
+                "aliased extension initializer",
+                RULE.to_owned(),
+                Some(
+                    "typealias Alias = Ready\nextension Alias { init?(flag: Bool = true) { return nil } }",
+                ),
+                Unknown,
+            ),
+            (
+                "extension of the nominal type",
+                RULE.to_owned(),
+                Some("extension Ready { static func helper() {} }"),
+                Unknown,
+            ),
+            (
+                "attached macro",
+                RULE.replace("struct Ready", "@AddsInitializer struct Ready"),
+                None,
+                Unknown,
+            ),
+            (
+                "freestanding macro",
+                RULE.to_owned(),
+                Some("#addsInitializer()"),
+                Unknown,
+            ),
+            (
+                "constructor name shadow",
+                RULE.to_owned(),
+                Some("func Ready(value: Int = 0) -> Other { Other() }"),
+                Unknown,
+            ),
+        ];
+        for (case, rule, additional, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            write(root.path(), "Package.swift", PACKAGE);
+            write(root.path(), "Sources/Core/Rule.swift", &rule);
+            write(root.path(), "Sources/Core/Consumer.swift", DIRECT);
+            if let Some(additional) = additional {
+                write(root.path(), "Sources/Core/Additional.swift", additional);
+            }
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert!(
+                scan.parse_issues.is_empty(),
+                "{case}: {:?}",
+                scan.parse_issues
+            );
+            assert_eq!(scan.specification_liveness.len(), 1, "{case}");
+            assert_eq!(scan.specification_liveness[0].status, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn swift_failable_initializer_cannot_resolve_an_imported_optional_evaluator() {
+        let root = tempfile::tempdir().unwrap();
+        let package = PACKAGE.replace(
+            r#".target(name: "Core")"#,
+            r#".target(name: "Core", dependencies: ["Other"])"#,
+        );
+        write(root.path(), "Package.swift", &package);
+        write(
+            root.path(),
+            "Sources/Other/OptionalEvaluator.swift",
+            "extension Optional { public func isSatisfiedBy(_ input: String) -> Bool { false } }",
+        );
+        write(
+            root.path(),
+            "Sources/Core/Rule.swift",
+            &RULE.replace("    func", "    init?() { return nil }\n    func"),
+        );
+        write(
+            root.path(),
+            "Sources/Core/Consumer.swift",
+            &format!("import Other\n{DIRECT}"),
+        );
+        let scan = scan_with_scope(root.path(), &[], None).unwrap();
+        assert!(scan.parse_issues.is_empty(), "{:?}", scan.parse_issues);
+        assert_eq!(scan.specification_liveness.len(), 1);
+        assert_eq!(scan.specification_liveness[0].status, Unknown);
     }
 
     #[test]

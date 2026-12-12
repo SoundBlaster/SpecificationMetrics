@@ -105,8 +105,12 @@ support the `name` and `dependencies` labels. Resources, exclusions, alternate
 manifests, and symlinks in the target leave its ownership unresolved. A
 single resolvable nominal declaration and exactly one instance
 `isSatisfiedBy(_:)` implementation returning `Bool` are required.
-Class inheritance, marker-only conformances, and competing evaluator
-overloads leave the affected use unresolved.
+The constructor must be the synthesized zero-argument initializer of a
+struct whose members are limited to methods and static properties. Explicit
+initializers, extensions of the
+type, competing extension initializers or evaluators, and attributes or
+macro invocations in the target leave the affected use unresolved. Class
+inheritance and marker-only conformances also remain unresolved.
 
 In a supported function, the resolver follows a simple local
 `let rule = Rule()` to a direct `rule.isSatisfiedBy(value)` call.
