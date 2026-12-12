@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ignore::WalkBuilder;
 use tree_sitter::{Language as TreeSitterLanguage, Node, Parser};
 
-use crate::liveness::{self, PythonSource, RustModuleAssignment, RustSource};
+use crate::liveness::{self, PythonSource, RustModuleAssignment, RustSource, SwiftSource};
 use crate::model::{
     Candidate, Language, ParseIssue, SCHEMA_VERSION, ScanReport, ScopeIssue,
     SpecificationDefinition,
@@ -73,6 +73,7 @@ pub fn scan_with_scope(
     let mut specifications = Vec::new();
     let mut python_sources = Vec::new();
     let mut rust_sources = Vec::new();
+    let mut swift_sources = Vec::new();
     let mut parse_issues = Vec::new();
     let mut marker_issues = Vec::new();
     let mut scope_issues = Vec::new();
@@ -86,14 +87,7 @@ pub fn scan_with_scope(
             .and_then(|extension| extension.to_str())
             .and_then(Language::from_extension)
             .expect("source_files returns only supported extensions");
-        let relative_path = if root.is_file() {
-            file.file_name().expect("source file has a name")
-        } else {
-            file.strip_prefix(&root)
-                .expect("file is inside root")
-                .as_os_str()
-        };
-        let relative_path = relative_path.to_string_lossy().replace('\\', "/");
+        let relative_path = relative_source_path(&root, &file);
         if !includes.is_empty()
             && !includes.iter().any(|included| {
                 relative_path == *included || relative_path.starts_with(&format!("{included}/"))
@@ -228,6 +222,13 @@ pub fn scan_with_scope(
             &mut state,
             false,
         );
+        if language == Language::Swift {
+            swift_sources.push(SwiftSource {
+                path: relative_path,
+                source: source.to_owned(),
+                tree,
+            });
+        }
     }
     if manifest.is_some() && application_files == 0 {
         scope_issues.push(ScopeIssue {
@@ -251,6 +252,8 @@ pub fn scan_with_scope(
         &specifications,
         &python_sources,
         &rust_sources,
+        &swift_sources,
+        &root,
         manifest.is_some_and(ScopeManifest::liveness_closed_world),
         !parse_issues.is_empty() || !marker_issues.is_empty() || !scope_issues.is_empty(),
     );
@@ -278,6 +281,17 @@ pub fn scan_with_scope(
         source_digest: source_hasher.finalize().to_hex().to_string(),
         parse_issues,
     })
+}
+
+fn relative_source_path(root: &Path, file: &Path) -> String {
+    let relative = if root.is_file() {
+        file.file_name().expect("source file has a name")
+    } else {
+        file.strip_prefix(root)
+            .expect("file is inside root")
+            .as_os_str()
+    };
+    relative.to_string_lossy().replace('\\', "/")
 }
 
 pub fn normalize_includes(includes: &[String]) -> Result<Vec<String>> {

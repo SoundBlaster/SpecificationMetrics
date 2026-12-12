@@ -2,9 +2,9 @@
 
 This contract defines liveness classification for named Specification
 declarations. Counting rule v9 implements conservative subsets for Python and
-Rust, including their declaration markers. The scanner recognizes declaration
-markers for Python, Swift, and Rust as described in the [declaration marker
-contract](declaration-marker-contract.md). Swift liveness remains `unknown`.
+Rust, including their declaration markers. Counting rule v12 adds a bounded
+Swift runtime-use resolver. Declaration markers are described in the
+[declaration marker contract](declaration-marker-contract.md).
 
 ## Unit and source boundary
 
@@ -48,7 +48,7 @@ that could contain uses also force `unknown`.
 | Language | Named declaration | Resolved runtime use | Externally visible or dynamic cases |
 | --- | --- | --- | --- |
 | Python | A class recognized through a Specification base class or the versioned class marker. | Resolve imports/aliases across the measured package; count construction or passing the class/instance to a known evaluator, combinator, or explicit registry. | A non-private importable class, a package export such as `__all__`, `getattr`/`globals` lookup, or unresolved plugin loading is `unknown` unless closed-world evidence resolves it. |
-| Swift | A class or struct conforming to a recognized Specification protocol or the `SpecificationMetricV1` marker. | Resolve module symbols; count construction, passing the value to evaluation/composition, or a statically declared registry factory. | `public`/`open` API, Objective-C runtime name lookup, incomplete target membership, or unresolved registration is `unknown` unless closed-world evidence resolves it. |
+| Swift | A class or struct conforming to a recognized Specification protocol or the `SpecificationMetricV1` marker. | Resolve a same-target local constructor and application through a direct instance `isSatisfiedBy(_:)` call with an explicitly typed input. | Unresolved ownership, reflection, registration, or absence of supported evidence leaves liveness `unknown`. |
 | Rust | A type with a recognized Specification trait implementation or the versioned marker trait. | Resolve crate/module paths; count value construction, passing the value to evaluation/composition, or an explicit static factory registration. | Public library API, incomplete crate/target membership, unresolved macro-generated registration, or runtime plugin lookup is `unknown` unless closed-world evidence resolves it. |
 
 ## Report and fixture requirements
@@ -96,7 +96,42 @@ private declaration is eligible for `dead` only when the selected source set
 resolves it under a conventional crate root such as `lib.rs` or `main.rs`.
 These cases must not be inferred `dead`. Rust
 `#[path]` ownership that the module resolver cannot map is likewise unknown.
-Swift liveness resolution is not implemented.
+Swift v12 resolves top-level, non-generic structs with a single direct
+`Specification` conformance inside a
+conventional SwiftPM `Sources/<Target>/` application cohort. It requires the
+selected target's literal `Package.swift` and all Swift files in that target,
+including file names hidden by scanner ignore rules. Target declarations
+support the `name` and `dependencies` labels. Resources, exclusions, alternate
+manifests, and symlinks in the target leave its ownership unresolved. A
+single resolvable nominal declaration and exactly one instance
+`isSatisfiedBy(_:)` implementation returning a resolved `Swift.Bool` are
+required.
+The constructor must be the synthesized zero-argument initializer of a
+struct whose members are limited to methods and static properties. Explicit
+initializers, extensions of the
+type, competing extension initializers or evaluators, and attributes or
+macro invocations in the target leave the affected use unresolved. Class
+inheritance and marker-only conformances also remain unresolved.
+
+In a supported function, the resolver follows a simple local
+`let rule = Rule()` to a direct `rule.isSatisfiedBy(value)` call.
+The input parameter or local binding must have the same explicit, plain
+type on both sides. Variadic parameters, modifiers such as `inout`, and
+implicitly unwrapped optionals leave the use unresolved. Its name must resolve to one shared nominal declaration in the
+target or to the Swift standard library. A `Swift.` qualifier must be
+unshadowed; an unqualified standard library type requires both files to avoid
+other module imports. File-local aliases, selective imports, and generic
+bindings can make the identity unresolved. The call must serve as a direct
+`if` or returned ternary condition, or be returned directly by a function with
+a resolved `Swift.Bool` result. The report records one use with its
+location and the constructor location. Passing a method reference to
+`Optional.map` or `Array.filter` remains `unknown` because imported overloads
+can change which higher-order method runs. The implemented subset leaves construction alone, an uninvoked
+method reference, uncertain bindings, conditional compilation, macros,
+registration, and other unsupported forms `unknown`. Swift v12 establishes
+positive source evidence only and assigns no Swift declaration `dead`.
+Liveness provides syntactic runtime-use evidence without proving that a
+function is reachable or an Optional contains a value.
 
 The versioned acceptance corpus is under
 [`tests/fixtures/liveness/v1`](../tests/fixtures/liveness/v1). Its
@@ -105,10 +140,9 @@ and Rust examples of cross-file use, module aliases, import-based re-exports,
 runtime class checks and patterns, static type registries, dynamic exports,
 cyclic re-exports, unreferenced private declarations, exported/public
 declarations, unresolved dynamic lookup, and explicit runtime registration.
-Python and Rust cases are exercised by the current test suite. Swift marker
-recognition is tested by scanner tests; Swift fixture expectations for runtime
-use remain the target contract, and the scanner reports these declarations as
-`unknown`.
+The test suite exercises all three languages. Swift cross-file evaluation is
+implemented. The corpus records `implemented_status` where the current
+resolver differs from a fixture's target status.
 The bounded real-package audits and their limits are recorded in
 [`python-liveness-real-package-audit.md`](python-liveness-real-package-audit.md)
 and [`rust-liveness-real-package-audit.md`](rust-liveness-real-package-audit.md).

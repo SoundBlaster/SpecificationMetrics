@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -10,6 +11,8 @@ mod python_decisions;
 pub(crate) use python_decisions::{ApplicationProfile, decision_applications};
 mod python_decision_flow;
 pub(crate) use python_decision_flow::{decision_flow, decision_flow_alias};
+mod swift;
+pub(crate) use swift::SwiftSource;
 
 use crate::model::{
     Language, SpecificationDefinition, SpecificationLiveness, SpecificationLivenessStatus,
@@ -43,11 +46,14 @@ pub fn classify(
     definitions: &[SpecificationDefinition],
     python_sources: &[PythonSource],
     rust_sources: &[RustSource],
+    swift_sources: &[SwiftSource],
+    root: &Path,
     closed_world: bool,
     incomplete: bool,
 ) -> Vec<SpecificationLiveness> {
     let python = PythonLiveness::new(python_sources, definitions);
     let rust = RustLiveness::new(rust_sources);
+    let swift = swift::SwiftLiveness::new(swift_sources, root);
     definitions
         .iter()
         .map(|definition| {
@@ -56,27 +62,17 @@ pub fn classify(
                     SpecificationLivenessStatus::Live,
                     "factory site is counted by source presence".to_owned(),
                 )
-            } else if definition.language == Language::Rust {
-                if incomplete {
-                    (
-                        SpecificationLivenessStatus::Unknown,
-                        "source parse or role assignment is incomplete".to_owned(),
-                    )
-                } else {
-                    rust.classify(definition, closed_world)
-                }
-            } else if definition.language != Language::Python {
-                (
-                    SpecificationLivenessStatus::Unknown,
-                    "liveness analysis is not implemented for this language".to_owned(),
-                )
             } else if incomplete {
                 (
                     SpecificationLivenessStatus::Unknown,
                     "source parse or role assignment is incomplete".to_owned(),
                 )
             } else {
-                python.classify(definition, definitions, closed_world)
+                match definition.language {
+                    Language::Python => python.classify(definition, definitions, closed_world),
+                    Language::Rust => rust.classify(definition, closed_world),
+                    Language::Swift => swift.classify(definition),
+                }
             };
             SpecificationLiveness {
                 language: definition.language,
@@ -1829,8 +1825,8 @@ mod tests {
     #[derive(Deserialize)]
     struct FixtureCase {
         id: String,
-        language: String,
         status: String,
+        implemented_status: Option<String>,
         world: String,
         files: Vec<String>,
     }
@@ -1848,7 +1844,15 @@ mod tests {
             }
         });
 
-        let results = super::classify(&definitions, &[], &[], false, true);
+        let results = super::classify(
+            &definitions,
+            &[],
+            &[],
+            &[],
+            super::Path::new("."),
+            false,
+            true,
+        );
         assert!(
             results
                 .iter()
@@ -1886,7 +1890,15 @@ mod tests {
             },
         ];
 
-        let results = super::classify(&definitions, &sources, &[], true, false);
+        let results = super::classify(
+            &definitions,
+            &sources,
+            &[],
+            &[],
+            super::Path::new("."),
+            true,
+            false,
+        );
         assert_eq!(results.len(), 2);
         assert!(
             results
@@ -1934,7 +1946,15 @@ mod tests {
             },
         ];
 
-        let results = super::classify(&definitions, &[], &rust_sources, true, false);
+        let results = super::classify(
+            &definitions,
+            &[],
+            &rust_sources,
+            &[],
+            super::Path::new("."),
+            true,
+            false,
+        );
         assert_eq!(results[0].status, SpecificationLivenessStatus::Dead);
         assert_eq!(results[1].status, SpecificationLivenessStatus::Live);
     }
@@ -1966,15 +1986,11 @@ mod tests {
             );
             assert_eq!(report.specification_liveness.len(), 1, "{}", case.id);
             let actual = report.specification_liveness[0].status;
-            let expected = if case.language == "swift" {
-                SpecificationLivenessStatus::Unknown
-            } else {
-                match case.status.as_str() {
-                    "live" => SpecificationLivenessStatus::Live,
-                    "dead" => SpecificationLivenessStatus::Dead,
-                    "unknown" => SpecificationLivenessStatus::Unknown,
-                    status => panic!("unsupported status in fixture {}: {status}", case.id),
-                }
+            let expected = match case.implemented_status.as_deref().unwrap_or(&case.status) {
+                "live" => SpecificationLivenessStatus::Live,
+                "dead" => SpecificationLivenessStatus::Dead,
+                "unknown" => SpecificationLivenessStatus::Unknown,
+                status => panic!("unsupported status in fixture {}: {status}", case.id),
             };
             assert_eq!(
                 actual, expected,
