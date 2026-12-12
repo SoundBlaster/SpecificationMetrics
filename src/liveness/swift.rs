@@ -377,7 +377,7 @@ fn evaluator_signature<'a>(node: Node<'_>, source: &'a [u8]) -> Option<(&'a str,
     }
     let mut parameters = children(method).filter(|child| child.kind() == "parameter");
     let parameter = parameters.next()?;
-    let input = child(parameter, "user_type")?;
+    let input = plain_input_type(parameter)?;
     let spelling = text(input, source);
     let parts = children(input).collect::<Vec<_>>();
     let simple = match parts.as_slice() {
@@ -392,8 +392,7 @@ fn evaluator_signature<'a>(node: Node<'_>, source: &'a [u8]) -> Option<(&'a str,
     };
     (parameters.next().is_none()
         && field_text(parameter, "external_name", source) == Some("_")
-        && simple
-        && parameter.named_child_count() == 3)
+        && simple)
         .then_some((spelling, field_text(method, "return_type", source)?))
 }
 
@@ -485,8 +484,29 @@ fn has_competing_extension(node: Node<'_>, type_name: &str, source: &[u8]) -> bo
         }))
 }
 
+// Inspect anonymous syntax as well: both a variadic T... and an implicitly
+// unwrapped T! can have a direct user_type child for T.
+fn plain_input_type(node: Node<'_>) -> Option<Node<'_>> {
+    let names = match node.kind() {
+        "parameter" => 1 + usize::from(node.child_by_field_name("external_name").is_some()),
+        "type_annotation" => 0,
+        _ => return None,
+    };
+    if node.child_count() != names + 2
+        || (0..names).any(|index| {
+            node.child(index)
+                .is_none_or(|child| child.kind() != "simple_identifier")
+        })
+        || node.child(names)?.kind() != ":"
+    {
+        return None;
+    }
+    let ty = node.child(names + 1)?;
+    (ty.kind() == "user_type").then_some(ty)
+}
+
 fn matches_input_type(node: Node<'_>, source: &[u8], input_type: &str) -> bool {
-    child(node, "user_type").is_some_and(|ty| text(ty, source) == input_type)
+    plain_input_type(node).is_some_and(|ty| text(ty, source) == input_type)
 }
 
 fn find_evaluation<'tree>(
@@ -1048,6 +1068,93 @@ public extension Specification {
                 ),
             );
             write(root.path(), "Sources/Core/Context.swift", nominal);
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert!(
+                scan.parse_issues.is_empty(),
+                "{case}: {:?}",
+                scan.parse_issues
+            );
+            assert_eq!(scan.specification_liveness.len(), 1, "{case}");
+            assert_eq!(scan.specification_liveness[0].status, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn swift_variadic_parameter_cannot_resolve_an_imported_array_evaluator() {
+        let root = tempfile::tempdir().unwrap();
+        let package = PACKAGE.replace(
+            r#".target(name: "Core")"#,
+            r#".target(name: "Core", dependencies: ["Other"])"#,
+        );
+        let other = r#"
+public protocol Specification {
+    associatedtype Input
+    func isSatisfiedBy(_ input: Input) -> Swift.Bool
+}
+public extension Specification {
+    func isSatisfiedBy(_ input: [Swift.String]) -> Swift.Bool { false }
+}
+"#;
+        let rule = RULE
+            .replace("String", "Swift.String")
+            .replace("-> Bool", "-> Swift.Bool");
+        let caller = DIRECT
+            .replace("String", "Swift.String...")
+            .replace("-> Bool", "-> Swift.Bool");
+        write(root.path(), "Package.swift", &package);
+        write(root.path(), "Sources/Other/Overload.swift", other);
+        write(
+            root.path(),
+            "Sources/Core/Rule.swift",
+            &format!("import Other\n{rule}"),
+        );
+        write(
+            root.path(),
+            "Sources/Core/Consumer.swift",
+            &format!("import Other\n{caller}"),
+        );
+        let scan = scan_with_scope(root.path(), &[], None).unwrap();
+        assert!(scan.parse_issues.is_empty(), "{:?}", scan.parse_issues);
+        assert_eq!(scan.specification_liveness.len(), 1);
+        assert_eq!(scan.specification_liveness[0].status, Unknown);
+    }
+
+    #[test]
+    fn swift_input_annotations_require_a_plain_type_on_both_sides() {
+        let local = DIRECT
+            .replace("let rule", "let value: String = input\n    let rule")
+            .replace("isSatisfiedBy(input)", "isSatisfiedBy(value)");
+        for (case, rule, caller, expected) in [
+            ("plain typed local", RULE.to_owned(), local.clone(), Live),
+            (
+                "implicitly unwrapped typed local",
+                RULE.to_owned(),
+                local.replace("value: String", "value: String!"),
+                Unknown,
+            ),
+            (
+                "modified caller parameter",
+                RULE.to_owned(),
+                DIRECT.replace(": String", ": inout String"),
+                Unknown,
+            ),
+            (
+                "variadic evaluator parameter",
+                RULE.replace(": String", ": String..."),
+                DIRECT.to_owned(),
+                Unknown,
+            ),
+            (
+                "implicitly unwrapped evaluator parameter",
+                RULE.replace(": String", ": String!"),
+                DIRECT.to_owned(),
+                Unknown,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            write(root.path(), "Package.swift", PACKAGE);
+            write(root.path(), "Sources/Core/Rule.swift", &rule);
+            write(root.path(), "Sources/Core/Consumer.swift", &caller);
             let scan = scan_with_scope(root.path(), &[], None).unwrap();
             assert!(
                 scan.parse_issues.is_empty(),

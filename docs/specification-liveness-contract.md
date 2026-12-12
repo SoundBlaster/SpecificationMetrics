@@ -115,8 +115,9 @@ inheritance and marker-only conformances also remain unresolved.
 
 In a supported function, the resolver follows a simple local
 `let rule = Rule()` to a direct `rule.isSatisfiedBy(value)` call.
-The input parameter or local binding must have the same explicit type on
-both sides. Its name must resolve to one shared nominal declaration in the
+The input parameter or local binding must have the same explicit, plain
+type on both sides. Variadic parameters, modifiers such as `inout`, and
+implicitly unwrapped optionals leave the use unresolved. Its name must resolve to one shared nominal declaration in the
 target or to the Swift standard library. A `Swift.` qualifier must be
 unshadowed; an unqualified standard library type requires both files to avoid
 other module imports. File-local aliases, selective imports, and generic
