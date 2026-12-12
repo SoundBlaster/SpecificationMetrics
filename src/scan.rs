@@ -73,14 +73,6 @@ pub fn scan_with_scope(
     let mut specifications = Vec::new();
     let mut python_sources = Vec::new();
     let mut rust_sources = Vec::new();
-    let swift_inventory = files
-        .iter()
-        .filter(|file| {
-            file.extension()
-                .is_some_and(|extension| extension == "swift")
-        })
-        .map(|file| relative_source_path(&root, file))
-        .collect::<Vec<_>>();
     let mut swift_sources = Vec::new();
     let mut parse_issues = Vec::new();
     let mut marker_issues = Vec::new();
@@ -261,7 +253,7 @@ pub fn scan_with_scope(
         &python_sources,
         &rust_sources,
         &swift_sources,
-        &swift_inventory,
+        &root,
         manifest.is_some_and(ScopeManifest::liveness_closed_world),
         !parse_issues.is_empty() || !marker_issues.is_empty() || !scope_issues.is_empty(),
     );

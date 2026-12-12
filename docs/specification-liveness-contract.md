@@ -98,10 +98,13 @@ These cases must not be inferred `dead`. Rust
 `#[path]` ownership that the module resolver cannot map is likewise unknown.
 Swift v12 resolves top-level, non-generic named classes and structs inside a
 conventional SwiftPM `Sources/<Target>/` application cohort. It requires the
-selected target's literal `Package.swift` and all discovered Swift files in
-that target, with a single resolvable nominal declaration and an instance
-`isSatisfiedBy` implementation. Custom target membership and alternate
-manifests leave target ownership unresolved.
+selected target's literal `Package.swift` and all Swift files in that target,
+including file names hidden by scanner ignore rules. Target declarations
+support the `name` and `dependencies` labels. Resources, exclusions, alternate
+manifests, and symlinks in the target leave its ownership unresolved. A
+single resolvable nominal declaration and an instance `isSatisfiedBy`
+implementation are required. Extensions in the target that could supply
+another evaluator or `map` overload leave the affected use unresolved.
 
 In a supported function, the resolver follows a simple local
 `let rule = Rule()` to `rule.isSatisfiedBy(value)` or

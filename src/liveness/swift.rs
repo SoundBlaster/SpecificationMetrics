@@ -1,4 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
 use tree_sitter::{Node, Tree};
 
 use crate::model::{SpecificationDefinition, SpecificationLivenessStatus};
@@ -14,16 +17,13 @@ pub(super) struct SwiftLiveness<'a> {
 }
 
 impl<'a> SwiftLiveness<'a> {
-    pub(super) fn new(sources: &'a [SwiftSource], inventory: &[String]) -> Self {
+    pub(super) fn new(sources: &'a [SwiftSource], root: &Path) -> Self {
         let mut targets = Vec::new();
         for manifest in sources {
             let Some(package) = package_prefix(&manifest.path) else {
                 continue;
             };
-            if inventory.iter().any(|path| {
-                path.strip_prefix(package)
-                    .is_some_and(|path| path.starts_with("Package@") && !path.contains('/'))
-            }) {
+            if has_alternate_manifest(root, package) != Some(false) {
                 continue;
             }
             for name in default_targets(manifest).unwrap_or_default() {
@@ -33,13 +33,7 @@ impl<'a> SwiftLiveness<'a> {
                     .filter(|source| source.path.starts_with(&directory))
                     .collect::<Vec<_>>();
                 if !target.is_empty()
-                    && inventory
-                        .iter()
-                        .filter(|path| path.starts_with(&directory))
-                        .all(|path| {
-                            package_prefix(path).is_none()
-                                && target.iter().any(|source| &source.path == path)
-                        })
+                    && target_sources_complete(root, &directory, &target) == Some(true)
                 {
                     targets.push(target);
                 }
@@ -103,7 +97,7 @@ impl<'a> SwiftLiveness<'a> {
                     && matches!(node.kind(), "simple_identifier" | "type_identifier")
                     && identifier(node, source_bytes) == definition.name
                     && is_name_binding(node))
-                    || is_competing_extension(node, source_bytes, &definition.name, "isSatisfiedBy")
+                    || extension_declares_member(node, source_bytes, "isSatisfiedBy")
             }) {
                 return None;
             }
@@ -111,7 +105,7 @@ impl<'a> SwiftLiveness<'a> {
 
         let optional_map_overload = target.iter().any(|source| {
             any_node(source.tree.root_node(), |node| {
-                is_competing_extension(node, source.source.as_bytes(), "Optional", "map")
+                extension_declares_member(node, source.source.as_bytes(), "map")
             })
         });
         for source in target {
@@ -180,6 +174,63 @@ fn package_prefix(path: &str) -> Option<&str> {
         .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
 }
 
+// Walk paths below the canonical measurement root and reject symlinks
+// in every directory component. The inventory uses names and file types only.
+fn checked_directory(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut directory = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        directory.push(name);
+        if !directory.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    Some(directory)
+}
+
+fn has_alternate_manifest(root: &Path, package: &str) -> Option<bool> {
+    for entry in fs::read_dir(checked_directory(root, package)?).ok()? {
+        let name = entry.ok()?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with("Package@") && name.ends_with(".swift"))
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn target_sources_complete(root: &Path, directory: &str, target: &[&SwiftSource]) -> Option<bool> {
+    let mut selected = target
+        .iter()
+        .map(|source| Path::new(&source.path))
+        .collect::<HashSet<_>>();
+    let mut directories = vec![checked_directory(root, directory)?];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let path = entry.path();
+            if kind.is_symlink() {
+                return Some(false);
+            }
+            if kind.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "swift")
+                && (!kind.is_file()
+                    || entry.file_name() == "Package.swift"
+                    || !selected.remove(path.strip_prefix(root).ok()?))
+            {
+                return Some(false);
+            }
+        }
+    }
+    Some(selected.is_empty())
+}
+
 fn default_targets(manifest: &SwiftSource) -> Option<HashSet<&str>> {
     let source = manifest.source.as_bytes();
     let root = manifest.tree.root_node();
@@ -226,10 +277,10 @@ fn default_targets(manifest: &SwiftSource) -> Option<HashSet<&str>> {
         if callee.kind() != "prefix_expression" || field_text(callee, "operation", source)? != "." {
             return None;
         }
-        if children(arguments).any(|argument| {
-            matches!(
+        if value_arguments(arguments).any(|argument| {
+            !matches!(
                 field_text(argument, "name", source),
-                Some("path" | "sources" | "exclude" | "plugins")
+                Some("name" | "dependencies")
             )
         }) {
             return None;
@@ -243,7 +294,12 @@ fn default_targets(manifest: &SwiftSource) -> Option<HashSet<&str>> {
             return None;
         }
         let name = text(*name_text, source);
-        if !seen.insert(name) {
+        if !matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        ) || name.contains(['/', '\\'])
+            || !seen.insert(name)
+        {
             return None;
         }
         match kind {
@@ -291,17 +347,16 @@ fn has_evaluator(node: Node<'_>, source: &[u8]) -> bool {
         })
 }
 
-fn is_competing_extension(node: Node<'_>, source: &[u8], name: &str, member: &str) -> bool {
+// An extension may add an applicable overload through a protocol, alias,
+// or constraint. Leave those calls unresolved without Swift type checking.
+fn extension_declares_member(node: Node<'_>, source: &[u8], member: &str) -> bool {
     node.kind() == "class_declaration"
         && field_text(node, "declaration_kind", source) == Some("extension")
-        && node.child_by_field_name("name").is_some_and(|target| {
-            children(target)
-                .filter(|node| node.kind() == "type_identifier")
-                .last()
-                .is_some_and(|node| identifier(node, source) == name)
-        })
         && node.child_by_field_name("body").is_some_and(|body| {
-            children(body).any(|node| field_text(node, "name", source) == Some(member))
+            children(body).any(|node| {
+                node.child_by_field_name("name")
+                    .is_some_and(|name| identifier(name, source) == member)
+            })
         })
 }
 
@@ -475,6 +530,7 @@ fn is_name_binding(node: Node<'_>) -> bool {
                 | "typealias_declaration"
                 | "associatedtype_declaration"
                 | "macro_declaration"
+                | "enum_entry"
         ) && field_is("name")
             && !(parent.kind() == "class_declaration"
                 && parent
@@ -522,6 +578,10 @@ fn call_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     let arguments = child(*suffix, "value_arguments")?;
     (suffix.kind() == "call_suffix" && suffix.named_child_count() == 1)
         .then_some((*callee, arguments))
+}
+
+fn value_arguments(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    children(node).filter(|node| node.kind() == "value_argument")
 }
 
 fn labeled_argument<'tree>(node: Node<'tree>, label: &str, source: &[u8]) -> Option<Node<'tree>> {
@@ -589,6 +649,12 @@ struct Ready: Specification {
 }
 "#;
 
+    fn write(root: &std::path::Path, path: &str, source: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+
     #[test]
     fn swift_optional_map_liveness_requires_resolved_application_evidence() {
         let scope = ScopeManifest::parse(
@@ -637,9 +703,7 @@ struct Ready: Specification {
             .into_iter()
             .flatten()
             {
-                let path = root.path().join(path);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, source).unwrap();
+                write(root.path(), path, source);
             }
             let scan = scan_with_scope(root.path(), &[], Some(&scope)).unwrap();
             assert_eq!(
@@ -659,5 +723,132 @@ struct Ready: Specification {
                 assert!(!scan.liveness_review_required);
             }
         }
+    }
+
+    const DIRECT: &str = r#"func evaluate(_ input: String) -> Bool {
+    let rule = Ready()
+    return rule.isSatisfiedBy(input)
+}
+"#;
+    const OVERLOAD: &str = r#"extension Specification {
+    func isSatisfiedBy(_ input: Int) -> Bool { input > 0 }
+}
+"#;
+
+    #[test]
+    fn swift_overloads_and_enum_case_shadowing_are_unknown() {
+        let cases = [
+            (
+                "protocol extension and direct call",
+                DIRECT.replace("String", "Int"),
+                Some(OVERLOAD),
+            ),
+            (
+                "protocol extension and Optional.map",
+                CONSUMER
+                    .replace("String", "Int")
+                    .replace("input.isEmpty", "input == 0"),
+                Some(OVERLOAD),
+            ),
+            (
+                "enum case shadows the nominal type",
+                format!(
+                    r#"enum Example {{
+                case other, Ready(value: String = "")
+                func isSatisfiedBy(_ input: String) -> Bool {{ true }}
+                static {DIRECT}
+            }}"#
+                ),
+                None,
+            ),
+        ];
+        for (case, consumer, overload) in cases {
+            let root = tempfile::tempdir().unwrap();
+            write(root.path(), "Package.swift", PACKAGE);
+            write(root.path(), "Sources/Core/Rule.swift", RULE);
+            write(root.path(), "Sources/Core/Consumer.swift", &consumer);
+            if let Some(overload) = overload {
+                write(root.path(), "Sources/Core/Overload.swift", overload);
+            }
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert!(
+                scan.parse_issues.is_empty(),
+                "{case}: {:?}",
+                scan.parse_issues
+            );
+            assert_eq!(scan.specification_liveness.len(), 1, "{case}");
+            assert_eq!(scan.specification_liveness[0].status, Unknown, "{case}");
+        }
+    }
+
+    #[test]
+    fn swift_ownership_checks_files_ignored_by_the_source_walker() {
+        for (ignore, hidden) in [
+            (".ignore", "Package@swift-6.0.swift"),
+            (".ignore", "Sources/Core/Overload.swift"),
+            (".gitignore", "Package@swift-6.0.swift"),
+            (".gitignore", "Sources/Core/Overload.swift"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            if ignore == ".gitignore" {
+                fs::create_dir(root.path().join(".git")).unwrap();
+            }
+            write(root.path(), "Package.swift", PACKAGE);
+            write(root.path(), "Sources/Core/Rule.swift", RULE);
+            write(root.path(), "Sources/Core/Consumer.swift", DIRECT);
+            write(root.path(), hidden, "ignored; its contents need not parse");
+            write(root.path(), ignore, hidden);
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert_eq!(scan.application_files, 3, "{ignore}: {hidden}");
+            assert!(scan.parse_issues.is_empty());
+            assert_eq!(
+                scan.specification_liveness[0].status, Unknown,
+                "{ignore}: {hidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn swift_resource_or_exclusion_labels_prevent_conventional_ownership() {
+        for option in [
+            r#"resources: [.copy("Examples")]"#,
+            r#"resources: [.process("Examples")]"#,
+            r#"exclude: ["Examples"]"#,
+            r#"`exclude`: ["Examples"]"#,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            write(
+                root.path(),
+                "Package.swift",
+                &PACKAGE.replace(
+                    r#".target(name: "Core")"#,
+                    &format!(r#".target(name: "Core", {option})"#),
+                ),
+            );
+            write(root.path(), "Sources/Core/Rule.swift", RULE);
+            write(root.path(), "Sources/Core/Examples/Consumer.swift", DIRECT);
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert!(
+                scan.parse_issues.is_empty(),
+                "{option}: {:?}",
+                scan.parse_issues
+            );
+            assert_eq!(scan.specification_liveness[0].status, Unknown, "{option}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_symlink_in_target_prevents_ownership_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(root.path(), "Package.swift", PACKAGE);
+        write(root.path(), "Sources/Core/Rule.swift", RULE);
+        write(root.path(), "Sources/Core/Consumer.swift", DIRECT);
+        std::os::unix::fs::symlink(outside.path(), root.path().join("Sources/Core/External"))
+            .unwrap();
+        let scan = scan_with_scope(root.path(), &[], None).unwrap();
+        assert!(scan.parse_issues.is_empty());
+        assert_eq!(scan.specification_liveness[0].status, Unknown);
     }
 }

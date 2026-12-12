@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -46,13 +47,13 @@ pub fn classify(
     python_sources: &[PythonSource],
     rust_sources: &[RustSource],
     swift_sources: &[SwiftSource],
-    swift_inventory: &[String],
+    root: &Path,
     closed_world: bool,
     incomplete: bool,
 ) -> Vec<SpecificationLiveness> {
     let python = PythonLiveness::new(python_sources, definitions);
     let rust = RustLiveness::new(rust_sources);
-    let swift = swift::SwiftLiveness::new(swift_sources, swift_inventory);
+    let swift = swift::SwiftLiveness::new(swift_sources, root);
     definitions
         .iter()
         .map(|definition| {
@@ -1843,7 +1844,15 @@ mod tests {
             }
         });
 
-        let results = super::classify(&definitions, &[], &[], &[], &[], false, true);
+        let results = super::classify(
+            &definitions,
+            &[],
+            &[],
+            &[],
+            super::Path::new("."),
+            false,
+            true,
+        );
         assert!(
             results
                 .iter()
@@ -1881,7 +1890,15 @@ mod tests {
             },
         ];
 
-        let results = super::classify(&definitions, &sources, &[], &[], &[], true, false);
+        let results = super::classify(
+            &definitions,
+            &sources,
+            &[],
+            &[],
+            super::Path::new("."),
+            true,
+            false,
+        );
         assert_eq!(results.len(), 2);
         assert!(
             results
@@ -1929,7 +1946,15 @@ mod tests {
             },
         ];
 
-        let results = super::classify(&definitions, &[], &rust_sources, &[], &[], true, false);
+        let results = super::classify(
+            &definitions,
+            &[],
+            &rust_sources,
+            &[],
+            super::Path::new("."),
+            true,
+            false,
+        );
         assert_eq!(results[0].status, SpecificationLivenessStatus::Dead);
         assert_eq!(results[1].status, SpecificationLivenessStatus::Live);
     }
