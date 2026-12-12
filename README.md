@@ -194,9 +194,10 @@ types can opt in through a local `SpecificationMetricV1` trait and a
 `struct`/`enum` implementation. Conventional crate/module paths are resolved;
 unmapped ownership stays provisional.
 
-Rule v12 can establish Swift liveness when a function constructs a recognized
-Specification in a local `let` and calls its `isSatisfiedBy` method or passes it
-to `map` on an explicitly typed Optional. Select the conventional SwiftPM
+Rule v12 can establish Swift liveness when a function constructs a struct
+with a direct `Specification` conformance in a local `let` and uses its
+`isSatisfiedBy(_:)` evaluator. It supports direct calls, `Optional.map`, and
+`Array.filter` with explicitly typed inputs. Select the conventional SwiftPM
 target sources and their literal `Package.swift` as application sources. The
 report includes construction and evaluation locations. Swift declarations
 without supported evidence remain `unknown`. Recollect both sides of a
