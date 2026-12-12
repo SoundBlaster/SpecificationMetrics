@@ -81,15 +81,25 @@ files from 12 to 3 while leaving all recorded U sites unchanged. Attribute
 previews still produce diagnostics and remain provisional; the implementation
 does not suppress those errors. See the [source-bound audit](swift-parser-isoinspector-audit.md).
 
+## Swift liveness in v12
+
+Counting rule v12 adds positive Swift runtime-use evidence for a local
+Specification instance evaluated directly or through `Optional.map` in a
+resolved conventional SwiftPM application target. An observed declaration can
+move from `unknown` to `live`, which can clear liveness review. Both statuses
+contribute to `S`, and the v12 change leaves decision accounting intact.
+Recollect both sides under v12 before comparing. See the
+[Specification liveness contract](specification-liveness-contract.md).
+
 ## Current implementation boundary
 
-Counting rule v11 implements versioned source roles, semantic manifest digests,
+Counting rule v12 implements versioned source roles, semantic manifest digests,
 the exact-subtree `inside_specification` exclusion for directly recognized
 definitions, factories, the Python type marker, the Swift
 `SpecificationMetricV1` protocol marker, and the Rust
 `SpecificationMetricV1` trait marker, plus reviewed exclusions. Python and
 Rust named declarations receive conservative `live`, `dead`, or `unknown`
-liveness statuses; Swift remains `unknown`.
+liveness statuses. Swift named declarations receive `live` or `unknown`.
 `--include` can still select owned production files or directories. An
 unrestricted directory-root measurement without a manifest is provisional
 discovery. The `provisional` flag also covers parse/marker errors, unassigned

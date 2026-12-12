@@ -209,12 +209,13 @@
       "language": "swift",
       "status": "live",
       "world": "closed",
-      "files": ["swift/cross_file_runtime_use/Ready.swift", "swift/cross_file_runtime_use/Consumer.swift"]
+      "files": ["swift/cross_file_runtime_use/Package.swift", "swift/cross_file_runtime_use/Sources/Fixture/Ready.swift", "swift/cross_file_runtime_use/Sources/Fixture/Consumer.swift"]
     },
     {
       "id": "swift.unreferenced_private",
       "language": "swift",
       "status": "dead",
+      "implemented_status": "unknown",
       "world": "closed",
       "files": ["swift/unreferenced_private/Unused.swift"]
     },
@@ -236,6 +237,7 @@
       "id": "swift.explicit_runtime_registration",
       "language": "swift",
       "status": "live",
+      "implemented_status": "unknown",
       "world": "open",
       "files": ["swift/explicit_runtime_registration/Rule.swift", "swift/explicit_runtime_registration/Registry.swift"]
     },

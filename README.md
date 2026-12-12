@@ -174,12 +174,12 @@ See the [v9 inheritance audit](docs/python-inheritance-counting-audit.md) for th
 SpecGraph reproduction and the distinction between analyzer corrections and
 application refactoring gains.
 
-Rule v11 classifies named Python and Rust Specification declarations as `live`,
+Named Python and Rust Specification declarations are classified as `live`,
 `dead`, or `unknown`. Resolved runtime uses stay in `S`; a private declaration
 without a resolved use leaves `S` only when a source-role manifest explicitly
 sets `[liveness] closed_world = true`. Public declarations, unresolved or
-ambiguous imports, dynamic lookup, incomplete scans, and Swift liveness remain `unknown` and
-therefore stay in `S`. Rust liveness resolves a bounded set of crate/module
+ambiguous imports, dynamic lookup, and incomplete scans can leave declarations
+`unknown` and in `S`. Rust liveness resolves a bounded set of crate/module
 paths and runtime constructions, including direct named imports and aliases.
 Ambiguous imports, unresolved dynamic trait-object lookup, and macro references
 outside known static registries remain `unknown`. Python classes can also opt in
@@ -192,8 +192,15 @@ Swift types can opt in by conforming to the exact unqualified
 `SpecificationMetricV1` protocol, directly or in a same-file extension. Rust
 types can opt in through a local `SpecificationMetricV1` trait and a
 `struct`/`enum` implementation. Conventional crate/module paths are resolved;
-unmapped ownership stays provisional. Swift liveness remains `unknown`; Rust
-uses the conservative resolver described above.
+unmapped ownership stays provisional.
+
+Rule v12 can establish Swift liveness when a function constructs a recognized
+Specification in a local `let` and calls its `isSatisfiedBy` method or passes it
+to `map` on an explicitly typed Optional. Select the conventional SwiftPM
+target sources and their literal `Package.swift` as application sources. The
+report includes construction and evaluation locations. Swift declarations
+without supported evidence remain `unknown`. Recollect both sides of a
+comparison with v12.
 
 The [counting contract](docs/counting-contract.md) defines the source ownership
 boundary and the disjoint reasons for removing a candidate from `U`. For a
