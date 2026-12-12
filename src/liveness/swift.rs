@@ -81,8 +81,19 @@ impl<'a> SwiftLiveness<'a> {
         {
             return None;
         }
-        let input_type = evaluator_input_type(declaration, bytes)?;
-        if has_name_binding(declaration, input_type, bytes) {
+        let (input_type, result_type) = evaluator_signature(declaration, bytes)?;
+        let explicit_bool = input_uses_implicit_swift("Swift.Bool", target) == Some(false);
+        let implicit_bool = input_uses_implicit_swift("Bool", target) == Some(true);
+        let is_swift_bool = |spelling, source| match spelling {
+            Some("Swift.Bool") => explicit_bool,
+            Some("Bool") => implicit_bool && !imports_other_modules(source),
+            _ => false,
+        };
+        if !is_swift_bool(Some(result_type), declaration_source) {
+            return None;
+        }
+        let input_uses_implicit_swift = input_uses_implicit_swift(input_type, target)?;
+        if input_uses_implicit_swift && imports_other_modules(declaration_source) {
             return None;
         }
         let declared_name = declaration.child_by_field_name("name")?;
@@ -103,6 +114,7 @@ impl<'a> SwiftLiveness<'a> {
         for source in target {
             if !source.source.contains(&definition.name)
                 || has_build_directive(source.tree.root_node(), source.source.as_bytes())
+                || (input_uses_implicit_swift && imports_other_modules(source))
                 || (source.path != definition.path && is_file_private(declaration, bytes))
             {
                 continue;
@@ -112,8 +124,9 @@ impl<'a> SwiftLiveness<'a> {
                 if !is_top_level_function(node) {
                     return false;
                 }
-                evidence =
-                    find_evaluation(node, source.source.as_bytes(), &definition.name, input_type);
+                let bytes = source.source.as_bytes();
+                let returns_bool = is_swift_bool(field_text(node, "return_type", bytes), source);
+                evidence = find_evaluation(node, bytes, &definition.name, input_type, returns_bool);
                 evidence.is_some()
             });
             if let Some((constructor, application)) = evidence {
@@ -337,7 +350,7 @@ fn has_synthesized_initializer(node: Node<'_>, source: &[u8]) -> bool {
     })
 }
 
-fn evaluator_input_type<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+fn evaluator_signature<'a>(node: Node<'_>, source: &'a [u8]) -> Option<(&'a str, &'a str)> {
     let body = node.child_by_field_name("body")?;
     let mut methods = children(body).filter(|member| {
         member
@@ -348,7 +361,6 @@ fn evaluator_input_type<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str>
     if methods.next().is_some()
         || method.kind() != "function_declaration"
         || method.child_by_field_name("body").is_none()
-        || field_text(method, "return_type", source) != Some("Bool")
         || is_file_private(method, source)
         || method.children(&mut method.walk()).any(|node| {
             matches!(
@@ -366,12 +378,87 @@ fn evaluator_input_type<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str>
     let mut parameters = children(method).filter(|child| child.kind() == "parameter");
     let parameter = parameters.next()?;
     let input = child(parameter, "user_type")?;
+    let spelling = text(input, source);
+    let parts = children(input).collect::<Vec<_>>();
+    let simple = match parts.as_slice() {
+        [name] => name.kind() == "type_identifier",
+        [module, name] => {
+            module.kind() == "type_identifier"
+                && spelling.starts_with("Swift.")
+                && text(*module, source) == "Swift"
+                && name.kind() == "type_identifier"
+        }
+        _ => false,
+    };
     (parameters.next().is_none()
         && field_text(parameter, "external_name", source) == Some("_")
-        && input.named_child_count() == 1
-        && child(input, "type_identifier").is_some()
+        && simple
         && parameter.named_child_count() == 3)
-        .then(|| text(input, source))
+        .then_some((spelling, field_text(method, "return_type", source)?))
+}
+
+// A shared nominal declaration fixes an unqualified name in this target.
+// Otherwise, only an unshadowed Swift prefix or import-free endpoints can
+// fix the name without inspecting external modules.
+fn input_uses_implicit_swift(spelling: &str, target: &[&SwiftSource]) -> Option<bool> {
+    let swift_qualified = spelling.starts_with("Swift.");
+    let binding_name = if swift_qualified {
+        "Swift"
+    } else {
+        spelling.trim_matches('`')
+    };
+    let mut shared_nominal = false;
+    for source in target {
+        let root = source.tree.root_node();
+        let bytes = source.source.as_bytes();
+        if any_node(root, |node| {
+            if !matches!(node.kind(), "type_identifier" | "simple_identifier")
+                || identifier(node, bytes) != binding_name
+                || !is_name_binding(node)
+            {
+                return false;
+            }
+            let Some(owner) = node.parent() else {
+                return true;
+            };
+            if swift_qualified {
+                return !owner
+                    .parent()
+                    .is_some_and(|parent| explicit_swift_import(parent, bytes));
+            }
+            if !shared_nominal
+                && owner.kind() == "class_declaration"
+                && owner.parent() == Some(root)
+                && matches!(
+                    field_text(owner, "declaration_kind", bytes),
+                    Some("struct" | "enum" | "class" | "actor")
+                )
+                && child(owner, "type_parameters").is_none()
+                && !is_file_private(owner, bytes)
+                && !has_build_directive(root, bytes)
+            {
+                shared_nominal = true;
+                false
+            } else {
+                true
+            }
+        }) {
+            return None;
+        }
+    }
+    Some(!swift_qualified && !shared_nominal)
+}
+
+fn explicit_swift_import(node: Node<'_>, source: &[u8]) -> bool {
+    node.kind() == "import_declaration"
+        && child(node, "identifier").is_some_and(|name| text(name, source) == "Swift")
+}
+
+fn imports_other_modules(source: &SwiftSource) -> bool {
+    children(source.tree.root_node()).any(|node| {
+        node.kind() == "import_declaration"
+            && !explicit_swift_import(node, source.source.as_bytes())
+    })
 }
 
 fn is_extension(node: Node<'_>, source: &[u8]) -> bool {
@@ -407,14 +494,8 @@ fn find_evaluation<'tree>(
     source: &[u8],
     type_name: &str,
     input_type: &str,
+    returns_bool: bool,
 ) -> Option<(Node<'tree>, Node<'tree>)> {
-    let scope = function
-        .parent()
-        .filter(|parent| parent.kind() != "source_file")
-        .unwrap_or(function);
-    if has_name_binding(scope, input_type, source) {
-        return None;
-    }
     let statements = child(function.child_by_field_name("body")?, "statements")?;
     let mut inputs = children(function)
         .filter(|node| node.kind() == "parameter" && matches_input_type(*node, source, input_type))
@@ -448,7 +529,8 @@ fn find_evaluation<'tree>(
             });
         }
         // Never follow captured bindings or descend into a second lexical scope.
-        if let Some(evidence) = find_call(statement, source, &rules, &inputs) {
+        if let Some(evidence) = find_boolean_call(statement, source, &rules, &inputs, returns_bool)
+        {
             return Some(evidence);
         }
         if let Some(name) = simple_binding(statement, source)
@@ -469,49 +551,53 @@ fn find_evaluation<'tree>(
     None
 }
 
-fn find_call<'tree>(
-    node: Node<'tree>,
+fn find_boolean_call<'tree>(
+    statement: Node<'tree>,
     source: &[u8],
     rules: &HashMap<&str, Node<'tree>>,
     inputs: &HashSet<&str>,
+    returns_bool: bool,
 ) -> Option<(Node<'tree>, Node<'tree>)> {
-    if let Some((callee, arguments)) = call_parts(node) {
-        let args = children(arguments).collect::<Vec<_>>();
-        if let [argument] = args.as_slice()
-            && argument.kind() == "value_argument"
-            && argument.child_by_field_name("name").is_none()
-            && let Some(value) = argument.child_by_field_name("value")
-            && value.kind() == "simple_identifier"
-            && inputs.contains(identifier(value, source))
-            && let Some(constructor) =
-                evaluator_receiver(callee, source).and_then(|receiver| rules.get(receiver))
+    let direct_call = |node| {
+        let (callee, arguments) = call_parts(node)?;
+        let mut arguments = children(arguments);
+        let argument = arguments.next()?;
+        if arguments.next().is_some()
+            || argument.kind() != "value_argument"
+            || argument.child_by_field_name("name").is_some()
         {
-            return Some((*constructor, node));
+            return None;
         }
-    }
-    let inspect = |child| find_call(child, source, rules, inputs);
-    // Only traverse evaluation expressions in the current lexical scope.
-    match node.kind() {
+        let value = argument.child_by_field_name("value")?;
+        let constructor = rules.get(evaluator_receiver(callee, source)?)?;
+        (value.kind() == "simple_identifier" && inputs.contains(identifier(value, source)))
+            .then_some((*constructor, node))
+    };
+    match statement.kind() {
         "if_statement"
-            if !children(node)
+            if !children(statement)
                 .any(|child| matches!(child.kind(), "value_binding_pattern" | "pattern")) =>
         {
-            node.children_by_field_name("condition", &mut node.walk())
-                .find_map(inspect)
+            statement
+                .children_by_field_name("condition", &mut statement.walk())
+                .find_map(direct_call)
         }
-        "call_expression"
-        | "call_suffix"
-        | "control_transfer_statement"
-        | "conjunction_expression"
-        | "disjunction_expression"
-        | "equality_expression"
-        | "nil_coalescing_expression"
-        | "prefix_expression"
-        | "ternary_expression"
-        | "tuple_expression"
-        | "value_argument"
-        | "value_arguments" => children(node).find_map(inspect),
-        "property_declaration" => node.child_by_field_name("value").and_then(inspect),
+        "control_transfer_statement"
+            if statement
+                .child(0)
+                .is_some_and(|token| token.kind() == "return") =>
+        {
+            let result = statement.child_by_field_name("result")?;
+            if result.kind() == "ternary_expression" {
+                result
+                    .child_by_field_name("condition")
+                    .and_then(direct_call)
+            } else if returns_bool {
+                direct_call(result)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -527,14 +613,6 @@ fn evaluator_receiver<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
             .child_by_field_name("suffix")
             .is_some_and(|name| identifier(name, source) == "isSatisfiedBy"))
     .then(|| identifier(target, source))
-}
-
-fn has_name_binding(scope: Node<'_>, name: &str, source: &[u8]) -> bool {
-    any_node(scope, |node| {
-        matches!(node.kind(), "simple_identifier" | "type_identifier")
-            && identifier(node, source) == name
-            && is_name_binding(node)
-    })
 }
 
 fn is_name_binding(node: Node<'_>) -> bool {
@@ -860,6 +938,227 @@ struct Ready: Specification {
     }
 
     #[test]
+    fn swift_evaluation_requires_a_shared_input_type_identity() {
+        let package = PACKAGE.replace(
+            r#".target(name: "Core")"#,
+            r#".target(name: "Core", dependencies: ["Other"])"#,
+        );
+        let other = r#"
+public protocol Specification {
+    associatedtype Input
+    func isSatisfiedBy(_ input: Input) -> Bool
+}
+public extension Specification {
+    func isSatisfiedBy(_ input: Int) -> Bool { false }
+    func isSatisfiedBy(_ input: Swift.String) -> Bool { false }
+}
+"#;
+        let alias = "fileprivate typealias String = Int";
+        let swift_shadow = "fileprivate enum Swift { typealias String = Int }";
+        let qualified_rule = RULE.replace("String", "Swift.String");
+        let qualified_call = DIRECT.replace("String", "Swift.String");
+        let shared_rule = RULE.replace("String", "Context");
+        let shared_call = DIRECT.replace("String", "Context");
+        for (case, rule, caller, nominal, expected) in [
+            (
+                "file alias at caller",
+                RULE.to_owned(),
+                format!("{alias}\n{DIRECT}"),
+                "",
+                Unknown,
+            ),
+            (
+                "file alias at evaluator",
+                format!("{alias}\n{RULE}"),
+                DIRECT.to_owned(),
+                "",
+                Unknown,
+            ),
+            (
+                "unqualified input with wildcard imports",
+                RULE.to_owned(),
+                DIRECT.to_owned(),
+                "",
+                Unknown,
+            ),
+            (
+                "qualified Swift input",
+                qualified_rule.clone(),
+                qualified_call.clone(),
+                "",
+                Live,
+            ),
+            (
+                "shadowed Swift qualifier at caller",
+                qualified_rule.clone(),
+                format!("{swift_shadow}\n{qualified_call}"),
+                "",
+                Unknown,
+            ),
+            (
+                "shadowed Swift qualifier at evaluator",
+                format!("{swift_shadow}\n{qualified_rule}"),
+                qualified_call,
+                "",
+                Unknown,
+            ),
+            (
+                "shared target nominal",
+                shared_rule.clone(),
+                shared_call.clone(),
+                "struct Context { let isEmpty: Bool }",
+                Live,
+            ),
+            (
+                "file alias shadows shared nominal",
+                shared_rule.clone(),
+                format!("fileprivate typealias Context = Int\n{shared_call}"),
+                "struct Context { let isEmpty: Bool }",
+                Unknown,
+            ),
+            (
+                "generic shadows shared nominal",
+                shared_rule.clone(),
+                shared_call.replace("func evaluate(", "func evaluate<Context>("),
+                "struct Context { let isEmpty: Bool }",
+                Unknown,
+            ),
+            (
+                "selective import may shadow shared nominal",
+                shared_rule,
+                format!("import struct Foreign.Context\n{shared_call}"),
+                "struct Context { let isEmpty: Bool }",
+                Unknown,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            write(root.path(), "Package.swift", &package);
+            write(root.path(), "Sources/Other/Overloads.swift", other);
+            write(
+                root.path(),
+                "Sources/Core/Rule.swift",
+                &format!("import Other\n{}", rule.replace("-> Bool", "-> Swift.Bool")),
+            );
+            write(
+                root.path(),
+                "Sources/Core/Consumer.swift",
+                &format!(
+                    "import Other\n{}",
+                    caller.replace("-> Bool", "-> Swift.Bool")
+                ),
+            );
+            write(root.path(), "Sources/Core/Context.swift", nominal);
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert!(
+                scan.parse_issues.is_empty(),
+                "{case}: {:?}",
+                scan.parse_issues
+            );
+            assert_eq!(scan.specification_liveness.len(), 1, "{case}");
+            assert_eq!(scan.specification_liveness[0].status, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn swift_evaluator_requires_a_standard_bool_context() {
+        let package = PACKAGE.replace(
+            r#".target(name: "Core")"#,
+            r#".target(name: "Core", dependencies: ["Other"])"#,
+        );
+        let other = r#"
+public protocol Specification {
+    associatedtype Input
+    func isSatisfiedBy(_ input: Input) -> Swift.Bool
+}
+public extension Specification {
+    func isSatisfiedBy(_ input: Swift.String) -> Int { 0 }
+}
+"#;
+        let rule = RULE
+            .replace("String", "Swift.String")
+            .replace("-> Bool", "-> Swift.Bool");
+        let caller = DIRECT
+            .replace("String", "Swift.String")
+            .replace("-> Bool", "-> Swift.Bool");
+        for (case, rule, consumer, expected) in [
+            ("native Bool return", rule.clone(), caller.clone(), Live),
+            (
+                "plain if condition",
+                rule.clone(),
+                caller.replace(
+                    "return rule.isSatisfiedBy(input)",
+                    "if rule.isSatisfiedBy(input) { return true }; return false",
+                ),
+                Live,
+            ),
+            (
+                "ternary condition",
+                rule.clone(),
+                caller.replace("Swift.Bool", "Int").replace(
+                    "return rule.isSatisfiedBy(input)",
+                    "return rule.isSatisfiedBy(input) ? 1 : 0",
+                ),
+                Live,
+            ),
+            (
+                "overload selected by return type",
+                rule.clone(),
+                caller.replace("Swift.Bool", "Int"),
+                Unknown,
+            ),
+            (
+                "overload hidden in a return call argument",
+                rule.clone(),
+                caller.replace(
+                    "return rule.isSatisfiedBy(input)",
+                    "return acceptsInt(rule.isSatisfiedBy(input))",
+                ),
+                Unknown,
+            ),
+            (
+                "shadowed Bool in return",
+                rule.clone(),
+                format!(
+                    "fileprivate typealias Bool = Int\n{}",
+                    caller.replace("Swift.Bool", "Bool")
+                ),
+                Unknown,
+            ),
+            (
+                "shadowed Bool in evaluator",
+                format!(
+                    "fileprivate typealias Bool = Int\n{}",
+                    rule.replace("Swift.Bool", "Bool")
+                ),
+                caller,
+                Unknown,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            write(root.path(), "Package.swift", &package);
+            write(root.path(), "Sources/Other/Overload.swift", other);
+            write(
+                root.path(),
+                "Sources/Core/Rule.swift",
+                &format!("import Other\n{rule}"),
+            );
+            write(
+                root.path(),
+                "Sources/Core/Consumer.swift",
+                &format!("import Other\n{consumer}"),
+            );
+            let scan = scan_with_scope(root.path(), &[], None).unwrap();
+            assert!(
+                scan.parse_issues.is_empty(),
+                "{case}: {:?}",
+                scan.parse_issues
+            );
+            assert_eq!(scan.specification_liveness.len(), 1, "{case}");
+            assert_eq!(scan.specification_liveness[0].status, expected, "{case}");
+        }
+    }
+
+    #[test]
     fn swift_liveness_requires_a_synthesized_nonfailable_initializer() {
         let cases = [
             ("synthesized", RULE.to_owned(), None, Live),
@@ -974,6 +1273,12 @@ struct Ready: Specification {
     #[test]
     fn swift_failable_initializer_cannot_resolve_an_imported_optional_evaluator() {
         let root = tempfile::tempdir().unwrap();
+        let rule = RULE
+            .replace("String", "Swift.String")
+            .replace("-> Bool", "-> Swift.Bool");
+        let call = DIRECT
+            .replace("String", "Swift.String")
+            .replace("-> Bool", "-> Swift.Bool");
         let package = PACKAGE.replace(
             r#".target(name: "Core")"#,
             r#".target(name: "Core", dependencies: ["Other"])"#,
@@ -987,12 +1292,12 @@ struct Ready: Specification {
         write(
             root.path(),
             "Sources/Core/Rule.swift",
-            &RULE.replace("    func", "    init?() { return nil }\n    func"),
+            &rule.replace("    func", "    init?() { return nil }\n    func"),
         );
         write(
             root.path(),
             "Sources/Core/Consumer.swift",
-            &format!("import Other\n{DIRECT}"),
+            &format!("import Other\n{call}"),
         );
         let scan = scan_with_scope(root.path(), &[], None).unwrap();
         assert!(scan.parse_issues.is_empty(), "{:?}", scan.parse_issues);

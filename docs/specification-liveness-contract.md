@@ -104,7 +104,8 @@ including file names hidden by scanner ignore rules. Target declarations
 support the `name` and `dependencies` labels. Resources, exclusions, alternate
 manifests, and symlinks in the target leave its ownership unresolved. A
 single resolvable nominal declaration and exactly one instance
-`isSatisfiedBy(_:)` implementation returning `Bool` are required.
+`isSatisfiedBy(_:)` implementation returning a resolved `Swift.Bool` are
+required.
 The constructor must be the synthesized zero-argument initializer of a
 struct whose members are limited to methods and static properties. Explicit
 initializers, extensions of the
@@ -114,8 +115,14 @@ inheritance and marker-only conformances also remain unresolved.
 
 In a supported function, the resolver follows a simple local
 `let rule = Rule()` to a direct `rule.isSatisfiedBy(value)` call.
-The input parameter or local binding must have an explicit type annotation
-matching the evaluator's parameter type. It records one resolved use with its
+The input parameter or local binding must have the same explicit type on
+both sides. Its name must resolve to one shared nominal declaration in the
+target or to the Swift standard library. A `Swift.` qualifier must be
+unshadowed; an unqualified standard library type requires both files to avoid
+other module imports. File-local aliases, selective imports, and generic
+bindings can make the identity unresolved. The call must serve as a direct
+`if` or returned ternary condition, or be returned directly by a function with
+a resolved `Swift.Bool` result. The report records one use with its
 location and the constructor location. Passing a method reference to
 `Optional.map` or `Array.filter` remains `unknown` because imported overloads
 can change which higher-order method runs. The implemented subset leaves construction alone, an uninvoked
