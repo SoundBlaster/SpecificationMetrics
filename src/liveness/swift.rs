@@ -278,11 +278,10 @@ fn default_targets(manifest: &SwiftSource) -> Option<HashSet<&str>> {
         if callee.kind() != "prefix_expression" || field_text(callee, "operation", source)? != "." {
             return None;
         }
-        if value_arguments(arguments).any(|argument| {
-            !matches!(
-                field_text(argument, "name", source),
-                Some("name" | "dependencies")
-            )
+        if value_arguments(arguments).any(|argument| match field_text(argument, "name", source) {
+            Some("name" | "dependencies") => false,
+            Some("resources") if kind == "testTarget" => false,
+            _ => true,
         }) {
             return None;
         }
@@ -770,6 +769,13 @@ mod tests {
 import PackageDescription
 let package = Package(name: "Fixture", targets: [.target(name: "Core"), .target(name: "Other"), .testTarget(name: "CoreTests")])
 "#;
+    const PACKAGE_WITH_TEST_RESOURCES: &str = r#"
+import PackageDescription
+let package = Package(name: "Fixture", targets: [
+    .target(name: "Core"),
+    .testTarget(name: "CoreTests", dependencies: ["Core"], resources: [.copy("Fixtures")])
+])
+"#;
     const RULE: &str = r#"
 struct Ready: Specification {
     func isSatisfiedBy(_ input: String) -> Bool { !input.isEmpty }
@@ -798,6 +804,8 @@ struct Ready: Specification {
         .unwrap();
         let cases = [
             ("resolved", "Sources/Core/Consumer.swift", DIRECT.to_owned(), None, PACKAGE, Live),
+            ("test target resources", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
+                None, PACKAGE_WITH_TEST_RESOURCES, Live),
             ("only construction", "Sources/Core/Consumer.swift",
                 DIRECT.replace("return rule.isSatisfiedBy(input)", "return true"),
                 None, PACKAGE, Unknown),
@@ -818,6 +826,8 @@ struct Ready: Specification {
                 Some(("Sources/Core/Duplicate.swift", "struct Ready {}")), PACKAGE, Unknown),
             ("other target", "Sources/Other/Consumer.swift", DIRECT.to_owned(), None, PACKAGE, Unknown),
             ("test-only use", "Tests/CoreTests/Consumer.swift", DIRECT.to_owned(), None, PACKAGE, Unknown),
+            ("test-only use with test target resources", "Tests/CoreTests/Consumer.swift", DIRECT.to_owned(),
+                None, PACKAGE_WITH_TEST_RESOURCES, Unknown),
             ("incomplete target", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
                 Some(("Sources/Core/Test.swift", "struct Ready {}")), PACKAGE, Unknown),
             ("incomplete parse", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
@@ -826,6 +836,8 @@ struct Ready: Specification {
                 None, PACKAGE, Unknown),
             ("custom target layout", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
                 None, "import PackageDescription\nlet package = Package(name: \"Fixture\", targets: [.target(name: \"Core\", sources: [\"Rule.swift\"])])", Unknown),
+            ("custom application resources", "Sources/Core/Consumer.swift", DIRECT.to_owned(),
+                None, "import PackageDescription\nlet package = Package(name: \"Fixture\", targets: [.target(name: \"Core\", resources: [.copy(\"Fixtures\")])])", Unknown),
         ];
         for (case, path, consumer, additional, package, expected) in cases {
             let root = tempfile::tempdir().unwrap();
